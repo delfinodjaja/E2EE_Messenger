@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+{% load static %}
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Messenger</title>
+    <link rel="stylesheet" href="{% static 'css/messenger.css' %}">
+</head>
+<body>
+    <div class="messenger-container">
+        <div class="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-header-top">
+                    <h2>Messages</h2>
+                    <button class="add-friend-btn" onclick="openAddFriendModal()">+</button>
+                </div>
+                <div class="search-box">
+                    <input type="text" placeholder="Search..." id="searchInput">
+                </div>
+            </div>
+            <div class="conversations" id="conversations">
+                {% for friend in friends %}
+                <div class="conversation-item"
+                     data-username="{{ friend.friend_email.username }}"
+                     data-fullname="{{ friend.friend_email.get_full_name|default:friend.friend_email.username }}"
+                     data-initials="{{ friend.friend_email.get_full_name.0|default:friend.friend_email.username.0 }}{{ friend.friend_email.last_name.0|default:'' }}"
+                     onclick="openChat(this)">
+                    <div class="avatar">{{ friend.friend_email.get_full_name.0|default:friend.friend_email.username.0 }}{{ friend.friend_email.last_name.0|default:"" }}</div>
+                    <div class="conversation-info">
+                        <div class="conversation-name">{{ friend.friend_email.get_full_name|default:friend.friend_email.username }}</div>
+                        <div class="conversation-preview">Start a conversation</div>
+                    </div>
+                </div>
+                {% empty %}
+                <div style="padding: 40px 20px; text-align: center; color: #a0aec0;">
+                    <p>No conversations yet.</p>
+                </div>
+                {% endfor %}
+            </div>
+        </div>
+
+        <div class="chat-area">
+            <div class="chat-header">
+                <button class="back-btn" onclick="goBack()">←</button>
+                <div class="chat-user-info">
+                    <div class="avatar" id="chatAvatar">?</div>
+                    <div class="chat-user-details">
+                        <div class="chat-user-name" id="chatUserName">Select a conversation</div>
+                        <div class="chat-user-status">Active now</div>
+                    </div>
+                </div>
+                <div class="chat-actions">
+                    <button class="icon-btn">ℹ️</button>
+                </div>
+            </div>
+            <div class="messages" id="messages">
+                <div class="no-chat-selected"><p>Select a friend to start messaging</p></div>
+            </div>
+            <div class="input-area">
+                <div class="input-wrapper">
+                    <input type="text" id="messageInput" placeholder="Select a chat first..." disabled onkeypress="handleKeyPress(event)">
+                    <button class="attach-btn">📎</button>
+                </div>
+                <button class="send-btn" id="sendBtn" onclick="sendMessage()" disabled>➤</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="addFriendModal" {% if add_friend_form.errors %}class="active"{% endif %}>
+        <div class="modal">
+            <div class="modal-header">
+                <h2 class="modal-title">Add Friend</h2>
+                <button class="close-modal" onclick="closeAddFriendModal()">✕</button>
+            </div>
+            {% if messages %}
+                {% for message in messages %}
+                    <div class="alert-message alert-{{ message.tags }}">{{ message }}</div>
+                {% endfor %}
+            {% endif %}
+            <form method="post" action="{% url 'add_friend' %}">
+                {% csrf_token %}
+                <div class="form-group">
+                    <label for="{{ add_friend_form.email.id_for_label }}">Friend's Email</label>
+                    {{ add_friend_form.email }}
+                    {% if add_friend_form.email.errors %}
+                        <ul class="errorlist">
+                            {% for error in add_friend_form.email.errors %}<li>{{ error }}</li>{% endfor %}
+                        </ul>
+                    {% endif %}
+                </div>
+                <div class="modal-actions">
+                    <button type="button" class="btn-secondary" onclick="closeAddFriendModal()">Cancel</button>
+                    <button type="submit" class="btn-primary">Send Request</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        let currentChatUser = null;
+        const currentUser = "{{ request.user.username }}";
+        let eventSource = null;
+        let lastMessageCount = 0;
+        let displayedMessages = new Set(); // Track displayed message IDs to prevent duplicates
+
+        function getCookie(name) {
+            let cookieValue = null;
+            if (document.cookie && document.cookie !== '') {
+                const cookies = document.cookie.split(';');
+                for (let i = 0; i < cookies.length; i++) {
+                    const cookie = cookies[i].trim();
+                    if (cookie.substring(0, name.length + 1) === (name + '=')) {
+                        cookieValue = decodeURIComponent(cookie.substring(name.length + 1));
+                        break;
+                    }
+                }
+            }
+            return cookieValue;
+        }
+
+        function goBack() {
+            document.querySelector('.messenger-container').classList.remove('chat-open');
+            stopSSE();
+        }
+
+        function startSSE() {
+            stopSSE();
+            if (!currentChatUser) return;
+            eventSource = new EventSource(`/message-stream/?friend=${currentChatUser}`);
+            eventSource.onopen = () => console.log('SSE connected');
+            eventSource.onmessage = function(event) {
+                try {
+                    const data = JSON.parse(event.data);
+                    if (data.status === 'success' && data.messages) {
+                        displayMessages(data.messages);
+                    }
+                } catch (error) {
+                    console.error('SSE parse error:', error);
+                }
+            };
+            eventSource.onerror = function() {
+                console.error('SSE error, reconnecting...');
+                stopSSE();
+                setTimeout(() => { if (currentChatUser) startSSE(); }, 3000);
+            };
+        }
+
+        function stopSSE() {
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+        }
+
+        function createMessageId(msg) {
+            // Create a unique ID for each message based on sender, text, and timestamp
+            return `${msg.sender}-${msg.text}-${msg.timestamp}`;
+        }
+
+        function displayMessages(messages) {
+            const container = document.getElementById('messages');
+
+            // If no messages, show empty state
+            if (messages.length === 0) {
+                container.innerHTML = '<div class="no-chat-selected"><p>No messages yet. Start the conversation!</p></div>';
+                lastMessageCount = 0;
+                displayedMessages.clear();
+                return;
+            }
+
+            // Remove empty state if present
+            const noChat = container.querySelector('.no-chat-selected');
+            if (noChat) noChat.remove();
+
+            // Only add NEW messages that haven't been displayed yet
+            let newMessagesAdded = false;
+            messages.forEach((msg, idx) => {
+                const msgId = createMessageId(msg);
+
+                // Skip if already displayed
+                if (displayedMessages.has(msgId)) return;
+
+                displayedMessages.add(msgId);
+                newMessagesAdded = true;
+
+                const isSent = msg.sender === currentUser;
+                let time = 'Just now';
+
+                // Enhanced debugging - log the full message object
+                console.log('Processing message:', JSON.stringify(msg));
+
+                try {
+                    if (msg.timestamp) {
+                        let date = null;
+
+                        // Handle number timestamps
+                        if (typeof msg.timestamp === 'number') {
+                            // Check if seconds or milliseconds
+                            date = msg.timestamp < 10000000000 ? new Date(msg.timestamp * 1000) : new Date(msg.timestamp);
+                            console.log('Number timestamp converted to:', date);
+                        }
+                        // Handle string timestamps
+                        else if (typeof msg.timestamp === 'string') {
+                            // Try direct parsing first
+                            date = new Date(msg.timestamp);
+                            console.log('String timestamp converted to:', date);
+
+                            // If invalid, try parsing as Unix timestamp string
+                            if (isNaN(date.getTime())) {
+                                const numTimestamp = parseFloat(msg.timestamp);
+                                if (!isNaN(numTimestamp)) {
+                                    date = numTimestamp < 10000000000 ? new Date(numTimestamp * 1000) : new Date(numTimestamp);
+                                    console.log('String parsed as number:', date);
+                                }
+                            }
+                        }
+
+                        // Check if date is valid and format it
+                        if (date && !isNaN(date.getTime())) {
+                            time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+                            console.log('Final time string:', time);
+                        } else {
+                            console.error('Could not parse timestamp:', msg.timestamp, 'Type:', typeof msg.timestamp);
+                        }
+                    } else {
+                        console.warn('Message has no timestamp property');
+                    }
+                } catch (error) {
+                    console.error('Timestamp parsing error:', error, 'for timestamp:', msg.timestamp);
+                }
+
+                const div = document.createElement('div');
+                div.className = `message ${isSent ? 'sent' : 'received'}`;
+                div.innerHTML = `<div class="message-content"><div class="message-text">${escapeHtml(msg.text)}</div><div class="message-time">${time}</div></div>`;
+                container.appendChild(div);
+            });
+
+            // Scroll to bottom if new messages were added
+            if (newMessagesAdded) {
+                container.scrollTop = container.scrollHeight;
+            }
+
+            lastMessageCount = messages.length;
+        }
+
+        function openChat(element) {
+            document.querySelectorAll('.conversation-item').forEach(c => c.classList.remove('active'));
+            element.classList.add('active');
+            currentChatUser = element.getAttribute('data-username');
+            document.getElementById('chatUserName').textContent = element.getAttribute('data-fullname');
+            document.getElementById('chatAvatar').textContent = element.getAttribute('data-initials');
+
+            // Clear messages completely when opening a new chat
+            document.getElementById('messages').innerHTML = '<div class="no-chat-selected"><p>Loading...</p></div>';
+            lastMessageCount = 0;
+            displayedMessages.clear(); // Clear the duplicate tracking
+
+            document.getElementById('messageInput').disabled = false;
+            document.getElementById('messageInput').placeholder = 'Type a message...';
+            document.getElementById('sendBtn').disabled = false;
+            document.querySelector('.messenger-container').classList.add('chat-open');
+            if (window.innerWidth > 768) document.getElementById('messageInput').focus();
+            startSSE();
+        }
+
+        async function sendMessage() {
+            const input = document.getElementById('messageInput');
+            const text = input.value.trim();
+            if (!text || !currentChatUser) return;
+
+            // Clear input immediately
+            input.value = '';
+
+            // Send to server (don't add to UI - let SSE handle it)
+            try {
+                const formData = new FormData();
+                formData.append('to', currentChatUser);
+                formData.append('message', text);
+                const response = await fetch('{% url "send" %}', {
+                    method: 'POST',
+                    headers: { 'X-CSRFToken': getCookie('csrftoken') },
+                    body: formData
+                });
+                const data = await response.json();
+                if (data.status !== 'sent') {
+                    console.error('Send failed:', data.detail);
+                    alert('Failed to send: ' + (data.detail || 'Unknown error'));
+                }
+            } catch (error) {
+                console.error('Send error:', error);
+                alert('Network error');
+            }
+        }
+
+        function handleKeyPress(e) {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+            }
+        }
+
+        function escapeHtml(text) {
+            const map = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'};
+            return text.replace(/[&<>"']/g, m => map[m]);
+        }
+
+        document.getElementById('searchInput').addEventListener('input', function(e) {
+            const term = e.target.value.toLowerCase();
+            document.querySelectorAll('.conversation-item').forEach(conv => {
+                const name = conv.querySelector('.conversation-name').textContent.toLowerCase();
+                conv.style.display = name.includes(term) ? 'flex' : 'none';
+            });
+        });
+
+        function openAddFriendModal() {
+            document.getElementById('addFriendModal').classList.add('active');
+        }
+
+        function closeAddFriendModal() {
+            document.getElementById('addFriendModal').classList.remove('active');
+        }
+
+        document.getElementById('addFriendModal').addEventListener('click', function(e) {
+            if (e.target === this) closeAddFriendModal();
+        });
+
+        window.addEventListener('beforeunload', stopSSE);
+
+        document.addEventListener('visibilitychange', function() {
+            if (document.visibilityState === 'visible' && currentChatUser && !eventSource) {
+                startSSE();
+            } else if (document.visibilityState === 'hidden') {
+                stopSSE();
+            }
+        });
+    </script>
+</body>
+</html>
